@@ -12,6 +12,11 @@ from sqlalchemy.orm import Session
 from ..db import get_db
 from .. import models
 
+import os
+from pathlib import Path
+
+UPLOAD_ROOT = os.path.abspath(os.getenv("UPLOAD_ROOT", "uploads"))
+
 router = APIRouter(prefix="/search", tags=["flask_search"])
 
 
@@ -41,6 +46,20 @@ def _bag_model_and_col(models_module):
         return Bag, Bag.name
     return Bag, None
 
+def _first_tree_photo_url(tree_id: int) -> str | None:
+    """Return /uploads/trees/{tree_id}/{first_file} if a file exists; else None."""
+    try:
+        folder = Path(UPLOAD_ROOT) / "trees" / str(tree_id)
+        if not folder.is_dir():
+            return None
+        # pick the first regular file (stable order not required)
+        for p in sorted(folder.iterdir()):
+            if p.is_file():
+                # we serve uploads under /uploads (mounted in main.py)
+                return f"/uploads/trees/{tree_id}/{p.name}"
+    except Exception:
+        pass
+    return None
 
 @router.get("/flasks")
 def search_flasks(
@@ -69,6 +88,7 @@ def search_flasks(
                 M.name.label("metal_name"),
                 T.tree_no.label("tree_no"),
                 W.metal_weight.label("metal_weight"),
+                T.photo_path.label("photo_path"),
             )
             .join(M, M.id == F.metal_id)
             .outerjoin(T, T.id == F.tree_id)
@@ -182,11 +202,18 @@ def search_flasks(
                 "metal_weight": float(r.metal_weight or 0.0),
                 "bag_nos": bags,
                 "bag_nos_text": ", ".join(bags),
+                "photo_url": _first_tree_photo_url(r.tree_id) if getattr(r, "tree_id", None) else None,
             }
         )
 
+
     for r in t_rows:
         bags = bag_by_tree.get(r.tree_id, [])
+
+        pp = getattr(r, "photo_path", None)
+        photo_url = f"/uploads/{pp}" if pp else None
+        # print("Photo URL:", photo_url)
+
         results.append(
             {
                 "id": f"tree-{r.tree_id}",
@@ -199,6 +226,7 @@ def search_flasks(
                 "metal_weight": float(r.metal_weight or 0.0),
                 "bag_nos": bags,
                 "bag_nos_text": ", ".join(bags),
+                "photo_url": _first_tree_photo_url(r.tree_id),
             }
         )
 

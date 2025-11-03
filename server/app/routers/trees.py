@@ -1,4 +1,8 @@
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi import UploadFile, File
+import os
+from pathlib import Path
+
 from sqlalchemy.orm import Session
 from sqlalchemy import select, and_
 from datetime import date as dtdate
@@ -9,6 +13,7 @@ from .. import models, schemas
 from ..formulas import est_metal_weight  # your existing helper
 
 router = APIRouter(prefix="/trees", tags=["trees"])
+UPLOAD_ROOT = os.path.abspath(os.getenv("UPLOAD_ROOT", "uploads"))
 
 # @router.get('/next_number')
 # def get_next_tree_number(date: dtdate, db: Session = Depends(get_db)):
@@ -125,3 +130,35 @@ def create_tree(payload: schemas.TreeCreate, db: Session = Depends(get_db)):
         status=tree.status.value,
         bag_nos=[b.bag_no for b in tree.bags],  # NEW
     )
+
+import os
+from pathlib import Path
+
+# put this near the top, same UPLOAD_ROOT default as main.py
+UPLOAD_ROOT = os.path.abspath(os.getenv("UPLOAD_ROOT", "uploads"))
+
+@router.post("/{tree_id}/photo")
+def upload_tree_photo(tree_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
+    tree = db.get(models.Tree, tree_id)
+    if not tree:
+        raise HTTPException(status_code=404, detail="Tree not found")
+
+    # Create a per-tree folder
+    folder = Path(UPLOAD_ROOT) / "trees" / str(tree_id)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    # Sanitize file name minimally (you can improve this if needed)
+    name = Path(file.filename).name
+    dest = folder / name
+
+    # Save chunks
+    with dest.open("wb") as f:
+        for chunk in iter(lambda: file.file.read(1024 * 1024), b""):
+            f.write(chunk)
+
+    # Persist relative path to DB (what the UI will use via /uploads)
+    rel_path = os.path.join("trees", str(tree_id), name)
+    tree.photo_path = rel_path
+    db.commit()
+
+    return {"photo_url": f"/uploads/{rel_path}"}
