@@ -12,8 +12,29 @@ from ..db import get_db
 from .. import models, schemas
 from ..formulas import est_metal_weight  # your existing helper
 
+import os, mimetypes, boto3
+b = os.environ['S3_BUCKET']
+r = os.environ['S3_REGION']
+s3 = boto3.client('s3', region_name=r)
+
+def fix(key):
+    ctype = mimetypes.guess_type(key)[0] or 'image/jpeg'
+    s3.copy_object(
+        Bucket=b, CopySource={'Bucket': b, 'Key': key}, Key=key,
+        MetadataDirective='REPLACE',
+        ContentType=ctype,
+        ContentDisposition='inline',
+    )
+    print('fixed', key, ctype)
+
+# examples:
+# fix('trees/22/Picture1.jpg')
+# loop a whole prefix if you want:
+for obj in boto3.resource('s3').Bucket(b).objects.filter(Prefix='trees/'):
+    fix(obj.key)
+
+
 router = APIRouter(prefix="/trees", tags=["trees"])
-UPLOAD_ROOT = os.path.abspath(os.getenv("UPLOAD_ROOT", "uploads"))
 
 # @router.get('/next_number')
 # def get_next_tree_number(date: dtdate, db: Session = Depends(get_db)):
@@ -139,26 +160,66 @@ UPLOAD_ROOT = os.path.abspath(os.getenv("UPLOAD_ROOT", "uploads"))
 
 @router.post("/{tree_id}/photo")
 def upload_tree_photo(tree_id: int, file: UploadFile = File(...), db: Session = Depends(get_db)):
+    # Validate tree
     tree = db.get(models.Tree, tree_id)
     if not tree:
         raise HTTPException(status_code=404, detail="Tree not found")
 
-    # Create a per-tree folder
-    folder = Path(UPLOAD_ROOT) / "trees" / str(tree_id)
-    folder.mkdir(parents=True, exist_ok=True)
+    # Validate S3 configuration (hard fail if missing)
+    import os, mimetypes, logging
+    S3_BUCKET = os.getenv("S3_BUCKET")
+    S3_REGION = os.getenv("S3_REGION")
+    S3_PUBLIC = (os.getenv("S3_PUBLIC", "false").lower() == "true")
+    S3_PRESIGN_EXPIRE = int(os.getenv("S3_PRESIGN_EXPIRE", "3600") or 3600)
 
-    # Sanitize file name minimally (you can improve this if needed)
-    name = Path(file.filename).name
-    dest = folder / name
+    if not (S3_BUCKET and S3_REGION and os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY")):
+        raise HTTPException(
+            status_code=500,
+            detail="S3 not configured: set S3_BUCKET, S3_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY"
+        )
 
-    # Save chunks
-    with dest.open("wb") as f:
-        for chunk in iter(lambda: file.file.read(1024 * 1024), b""):
-            f.write(chunk)
+    # Read file bytes
+    data = file.file.read() or b""
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty upload")
 
-    # Persist relative path to DB (what the UI will use via /uploads)
-    rel_path = os.path.join("trees", str(tree_id), name)
-    tree.photo_path = rel_path
+    # Build object key and content-type
+    from pathlib import Path as _P
+    safe_name = _P(file.filename or "upload.jpg").name
+    key = f"trees/{tree_id}/{safe_name}"
+    content_type = file.content_type or mimetypes.guess_type(safe_name)[0] or "image/jpeg"
+
+    # Upload to S3 (no fallback)
+    try:
+        import boto3
+        s3 = boto3.client("s3", region_name=S3_REGION)
+        logging.info(f"[S3] put_object bucket={S3_BUCKET} key={key} bytes={len(data)} ctype={content_type}")
+        s3.put_object(
+            Bucket=S3_BUCKET,
+            Key=key,
+            Body=data,
+            ContentType=content_type,
+            ContentDisposition="inline",   # make browsers open, not download
+        )
+    except Exception as ex:
+        logging.exception("[S3] put_object failed")
+        raise HTTPException(status_code=502, detail=f"S3 upload failed: {ex}")
+
+    # Persist the S3 key (not the URL) and return URL (public or presigned)
+    tree.photo_path = key
     db.commit()
 
-    return {"photo_url": f"/uploads/{rel_path}"}
+    if S3_PUBLIC:
+        url = f"https://{S3_BUCKET}.s3.{S3_REGION}.amazonaws.com/{key}"
+    else:
+        url = s3.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": S3_BUCKET,
+                "Key": key,
+                "ResponseContentDisposition": "inline",
+                "ResponseContentType": content_type,
+            },
+            ExpiresIn=S3_PRESIGN_EXPIRE,
+        )
+    return {"photo_url": url}

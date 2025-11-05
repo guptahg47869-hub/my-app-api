@@ -15,7 +15,13 @@ from .. import models
 import os
 from pathlib import Path
 
-UPLOAD_ROOT = os.path.abspath(os.getenv("UPLOAD_ROOT", "uploads"))
+import boto3
+
+S3_BUCKET = os.getenv("S3_BUCKET")
+S3_REGION = os.getenv("S3_REGION")
+S3_PUBLIC = (os.getenv("S3_PUBLIC", "false").lower() == "true")
+S3_PRESIGN_EXPIRE = int(os.getenv("S3_PRESIGN_EXPIRE", "3600") or 3600)
+
 
 router = APIRouter(prefix="/search", tags=["flask_search"])
 
@@ -46,20 +52,35 @@ def _bag_model_and_col(models_module):
         return Bag, Bag.name
     return Bag, None
 
-def _first_tree_photo_url(tree_id: int) -> str | None:
-    """Return /uploads/trees/{tree_id}/{first_file} if a file exists; else None."""
+
+import mimetypes
+from urllib.parse import quote
+
+def _s3_url_from_key(key: str | None) -> str | None:
+    if not key or not S3_BUCKET or not S3_REGION:
+        return None
+    
+    ctype = mimetypes.guess_type(key)[0] or "image/jpeg"
+
+    if S3_PUBLIC:
+        return f"https://{S3_BUCKET}.s3.{S3_REGION}.amazonaws.com/{key}"
+
+        # base = f"https://{S3_BUCKET}.s3.{S3_REGION}.amazonaws.com/{key}"
+        # return f"{base}?response-content-disposition=inline&response-content-type={quote(ctype)}"
+    
+
     try:
-        folder = Path(UPLOAD_ROOT) / "trees" / str(tree_id)
-        if not folder.is_dir():
-            return None
-        # pick the first regular file (stable order not required)
-        for p in sorted(folder.iterdir()):
-            if p.is_file():
-                # we serve uploads under /uploads (mounted in main.py)
-                return f"/uploads/trees/{tree_id}/{p.name}"
+        s3 = boto3.client("s3", region_name=S3_REGION)
+        return s3.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": S3_BUCKET, 
+                    "Key": key,
+                    "ResponseContentDisposition": "inline",
+                    "ResponseContentType": ctype,},
+            ExpiresIn=S3_PRESIGN_EXPIRE,
+        )
     except Exception:
-        pass
-    return None
+        return None
 
 @router.get("/flasks")
 def search_flasks(
@@ -126,6 +147,7 @@ def search_flasks(
                 T.tree_no,
                 M.name.label("metal_name"),
                 T.est_metal_weight.label("metal_weight"),
+                T.photo_path.label("photo_path"), 
             )
             .join(M, M.id == T.metal_id)
             .where(T.status == models.TreeStatus.transit)
@@ -190,6 +212,10 @@ def search_flasks(
                 if btxt not in seen:
                     seen.add(btxt); bags.append(btxt)
 
+        photo_url = _s3_url_from_key(getattr(r, "photo_path", None))
+
+        # print("Flask Photo URL:", photo_url)
+
         results.append(
             {
                 "id": r.flask_id,
@@ -202,7 +228,7 @@ def search_flasks(
                 "metal_weight": float(r.metal_weight or 0.0),
                 "bag_nos": bags,
                 "bag_nos_text": ", ".join(bags),
-                "photo_url": _first_tree_photo_url(r.tree_id) if getattr(r, "tree_id", None) else None,
+                "photo_url": photo_url,
             }
         )
 
@@ -210,9 +236,8 @@ def search_flasks(
     for r in t_rows:
         bags = bag_by_tree.get(r.tree_id, [])
 
-        pp = getattr(r, "photo_path", None)
-        photo_url = f"/uploads/{pp}" if pp else None
-        # print("Photo URL:", photo_url)
+        photo_url = _s3_url_from_key(getattr(r, "photo_path", None))
+        # print("Tree Photo URL:", photo_url)
 
         results.append(
             {
@@ -226,7 +251,7 @@ def search_flasks(
                 "metal_weight": float(r.metal_weight or 0.0),
                 "bag_nos": bags,
                 "bag_nos_text": ", ".join(bags),
-                "photo_url": _first_tree_photo_url(r.tree_id),
+                "photo_url": photo_url,
             }
         )
 
