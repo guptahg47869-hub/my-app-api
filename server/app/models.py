@@ -44,6 +44,8 @@ class Tree(Base):
     posted_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
     posted_by: Mapped[str] = mapped_column(String(64), nullable=False)
 
+    photo_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
     __table_args__ = (UniqueConstraint('tree_no', name='uq_tree_no'),)
     bags = relationship("Bag", secondary="tree_bags", back_populates="trees")
 
